@@ -52,10 +52,15 @@ these rules without exception:
 
 6. **Quality Gates Before Every Commit:**
    - **In this repository (`totaldrop-app/.github`):**
-     - Run the governance, `CODEOWNERS`, and YAML issue-form checks defined in
-       `.github/workflows/ci.yml` (plus `python3 -m unittest discover -s tools -p "test_*.py" -v`
-       when Python tool tests are present).
-   - **In Rust workspace repositories (`totaldrop`, `totaldrop-core`, `totaldrop-servers`, and client repos):**
+     - Run the governance, `CODEOWNERS`, YAML issue-form/workflow, and SPDX
+       header (`tools/*.py`, `.github/workflows/*.yml`, `.github/workflows/*.yaml`)
+       checks defined in `.github/workflows/ci.yml`, plus
+       `python3 -m unittest discover -s tools -p "test_*.py" -v`.
+   - **In Rust workspace repositories (`totaldrop`, `totaldrop-core`, `totaldrop-servers`,
+     `totaldrop-linux`, `totaldrop-android`, `totaldrop-cli-bsd`, `totaldrop-formal-fuzz`,
+     `totaldrop-windows`, `totaldrop-macos`, `totaldrop-ios-tvos`, and reserved
+     `totaldrop-web-wasm` — each carries a root `Cargo.toml` workspace for core or
+     FFI crates; `totaldrop-site` and `totaldrop-app/.github` are non-Rust repos):**
      - `cargo fmt --all -- --check`
      - `cargo clippy --workspace --all-targets --locked -- -D warnings`
      - `cargo test --workspace --locked`
