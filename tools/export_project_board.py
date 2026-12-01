@@ -241,6 +241,7 @@ query($owner: String!, $name: String!, $after: String) {
         number
         title
         isDraft
+        authorAssociation
         body
         closingIssuesReferences(first: 20) {
           nodes {
@@ -362,7 +363,10 @@ def graphql_request(
 ) -> dict[str, Any]:
     """Execute a single authenticated GitHub GraphQL POST request."""
     if not token:
-        raise ProjectExportError("missing_token", "ORG_PROJECT_TOKEN is empty or unset.")
+        raise ProjectExportError(
+            "missing_token",
+            "Project GraphQL token (ORG_PROJECT_TOKEN / ORG_PROJECT_READ_TOKEN) is empty or unset.",
+        )
 
     payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
     req = urllib.request.Request(
@@ -532,10 +536,32 @@ def _normalize_item(node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+TRUSTED_PR_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+def normalize_repo_key(repo_full_name: str) -> str:
+    """Return a canonical lowercase owner/repo key for case-insensitive matching."""
+    return sanitize_text(repo_full_name, collapse_whitespace=True).lower()
+
+
+def is_trusted_pr_author(pr_node: dict[str, Any]) -> bool:
+    """Allow only org owners, members, and collaborators to drive Kanban transitions.
+
+    This ignores drive-by fork and non-member pull requests (`NONE`, `FIRST_TIMER`,
+    `FIRST_TIME_CONTRIBUTOR`, `CONTRIBUTOR`, `MANNEQUIN`, or missing) while still
+    honoring pull requests opened by maintainers/members from their personal forks.
+    """
+    assoc = str(pr_node.get("authorAssociation") or "").strip().upper()
+    return assoc in TRUSTED_PR_AUTHOR_ASSOCIATIONS
+
+
 def extract_pr_linked_issues(
     repo_full_name: str, pr_node: dict[str, Any]
 ) -> set[tuple[str, int]]:
     """Extract target (repo_full_name, issue_number) pairs linked to an open PR.
+
+    Repository keys are normalized to lowercase so case variants such as
+    `TotalDrop-App/TotalDrop#42` match `totaldrop-app/totaldrop#42`.
 
     Uses a two-tier rule:
     1. Primary targets: GraphQL `closingIssuesReferences` and `Closes`/`Fixes`/`Resolves`
@@ -545,6 +571,7 @@ def extract_pr_linked_issues(
        avoiding false positives on follow-up tracking issues mentioned in PRs that already
        close their own primary issue.
     """
+    base_repo = normalize_repo_key(repo_full_name)
     primary: set[tuple[str, int]] = set()
     closing_nodes = ((pr_node.get("closingIssuesReferences") or {}).get("nodes")) or []
     for ref in closing_nodes:
@@ -553,14 +580,14 @@ def extract_pr_linked_issues(
         num = ref.get("number")
         ref_repo = ((ref.get("repository") or {}).get("nameWithOwner")) or repo_full_name
         if isinstance(num, int):
-            primary.add((str(ref_repo), num))
+            primary.add((normalize_repo_key(str(ref_repo)), num))
 
     body = str(pr_node.get("body") or "")
     for cross_repo, cross_num, local_num in PRIMARY_BODY_ISSUE_RE.findall(body):
         if cross_repo and cross_num:
-            primary.add((cross_repo, int(cross_num)))
+            primary.add((normalize_repo_key(cross_repo), int(cross_num)))
         elif local_num:
-            primary.add((repo_full_name, int(local_num)))
+            primary.add((base_repo, int(local_num)))
 
     if primary:
         return primary
@@ -568,9 +595,9 @@ def extract_pr_linked_issues(
     fallback: set[tuple[str, int]] = set()
     for cross_repo, cross_num, local_num in FALLBACK_BODY_ISSUE_RE.findall(body):
         if cross_repo and cross_num:
-            fallback.add((cross_repo, int(cross_num)))
+            fallback.add((normalize_repo_key(cross_repo), int(cross_num)))
         elif local_num:
-            fallback.add((repo_full_name, int(local_num)))
+            fallback.add((base_repo, int(local_num)))
     return fallback
 
 
@@ -690,6 +717,8 @@ def _fetch_org_repo_state(
             for pr_node in pconn.get("nodes") or []:
                 if not isinstance(pr_node, dict):
                     continue
+                if not is_trusted_pr_author(pr_node):
+                    continue
                 targets = extract_pr_linked_issues(repo_full, pr_node)
                 if bool(pr_node.get("isDraft", False)):
                     draft_linked.update(targets)
@@ -755,7 +784,7 @@ def reconcile_project_board(
 
     project_id = str(project.get("id") or "")
     already_linked_repos = {
-        str(r.get("nameWithOwner"))
+        normalize_repo_key(str(r.get("nameWithOwner")))
         for r in (((project.get("repositories") or {}).get("nodes")) or [])
         if isinstance(r, dict) and r.get("nameWithOwner")
     }
@@ -805,7 +834,7 @@ def reconcile_project_board(
         issue_num = content.get("number")
         if not repo_full or not isinstance(issue_num, int):
             continue
-        key = (repo_full, issue_num)
+        key = (normalize_repo_key(repo_full), issue_num)
         tracked_issues.add(key)
 
         current_status = item["status"]
@@ -840,6 +869,9 @@ def reconcile_project_board(
             elif current_status.lower() == in_review_name.lower():
                 desired_option = (backlog_id, backlog_name)
                 reason = "open issue no longer has a linked open PR"
+            elif current_status.lower() == "(no status)":
+                desired_option = (backlog_id, backlog_name)
+                reason = "tracked open issue has no Status set"
 
         if desired_option is not None:
             planned_updates.append(
@@ -855,7 +887,7 @@ def reconcile_project_board(
 
     planned_additions: list[dict[str, Any]] = []
     for issue in open_issues:
-        key = (issue["repo"], issue["number"])
+        key = (normalize_repo_key(issue["repo"]), issue["number"])
         if key in tracked_issues:
             continue
         if key in ready_linked:
@@ -880,7 +912,7 @@ def reconcile_project_board(
     newly_linked_repos: list[str] = []
     repo_link_warning = ""
     for repo_info in org_repos:
-        if repo_info["id"] and repo_info["full_name"] not in already_linked_repos:
+        if repo_info["id"] and normalize_repo_key(repo_info["full_name"]) not in already_linked_repos:
             try:
                 req(
                     LINK_PROJECT_REPO_MUTATION,
@@ -898,6 +930,7 @@ def reconcile_project_board(
 
     applied_updates: list[dict[str, str]] = []
     applied_additions: list[dict[str, str]] = []
+    skipped_additions: list[dict[str, str]] = []
 
     try:
         for upd in planned_updates:
@@ -934,21 +967,28 @@ def reconcile_project_board(
 
         # Allow GitHub's built-in asynchronous "Item added / PR linked" ProjectV2 hook to
         # settle before writing the authoritative Status column for newly onboarded items.
-        if added_with_ids and post_add_settle_seconds > 0:
+        if any(item_id for item_id, _ in added_with_ids) and post_add_settle_seconds > 0:
             time.sleep(post_add_settle_seconds)
 
         for new_item_id, add in added_with_ids:
-            if new_item_id:
-                req(
-                    UPDATE_PROJECT_STATUS_MUTATION,
+            if not new_item_id:
+                skipped_additions.append(
                     {
-                        "projectId": project_id,
-                        "itemId": new_item_id,
-                        "fieldId": status_field_id,
-                        "optionId": add["option_id"],
-                    },
-                    project_token,
+                        "ref": add["ref"],
+                        "reason": "addProjectV2ItemById returned an empty item id",
+                    }
                 )
+                continue
+            req(
+                UPDATE_PROJECT_STATUS_MUTATION,
+                {
+                    "projectId": project_id,
+                    "itemId": new_item_id,
+                    "fieldId": status_field_id,
+                    "optionId": add["option_id"],
+                },
+                project_token,
+            )
             applied_additions.append(
                 {
                     "ref": add["ref"],
@@ -969,6 +1009,8 @@ def reconcile_project_board(
                 "status_updates": applied_updates,
                 "added_items": applied_additions,
             }
+            if skipped_additions:
+                ro_result["skipped_additions"] = skipped_additions
             if repo_link_warning:
                 ro_result["repo_link_warning"] = repo_link_warning
             return ro_result
@@ -984,6 +1026,8 @@ def reconcile_project_board(
         "status_updates": applied_updates,
         "added_items": applied_additions,
     }
+    if skipped_additions:
+        result["skipped_additions"] = skipped_additions
     if repo_link_warning:
         result["repo_link_warning"] = repo_link_warning
     return result
@@ -1249,7 +1293,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    token = os.environ.get("ORG_PROJECT_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    if args.reconcile:
+        token = os.environ.get("ORG_PROJECT_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    else:
+        token = (
+            os.environ.get("ORG_PROJECT_READ_TOKEN")
+            or os.environ.get("ORG_PROJECT_TOKEN")
+            or os.environ.get("GH_TOKEN")
+            or ""
+        )
     repo_read_token = os.environ.get("GH_PUBLIC_TOKEN") or token
 
     reconcile_summary: dict[str, Any] | None = None
