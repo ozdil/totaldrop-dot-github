@@ -26,7 +26,9 @@ from export_project_board import (
     escape_md_cell,
     extract_pr_linked_issues,
     fetch_project_snapshot,
+    is_trusted_pr_author,
     main,
+    normalize_repo_key,
     reconcile_project_board,
     render_markdown_summary,
     sanitize_text,
@@ -503,6 +505,7 @@ class ExportProjectBoardTests(unittest.TestCase):
                                         "number": 546,
                                         "title": "feat: direct upgrade (#32)",
                                         "isDraft": False,
+                                        "authorAssociation": "OWNER",
                                         "body": "",
                                         "closingIssuesReferences": {
                                             "nodes": [
@@ -519,6 +522,7 @@ class ExportProjectBoardTests(unittest.TestCase):
                                         "number": 499,
                                         "title": "feat: resume",
                                         "isDraft": True,
+                                        "authorAssociation": "OWNER",
                                         "body": "Refs #31",
                                         "closingIssuesReferences": {"nodes": []},
                                     },
@@ -535,6 +539,7 @@ class ExportProjectBoardTests(unittest.TestCase):
                                     "number": 6,
                                     "title": "fix(site): remove Mustafa (#5)",
                                     "isDraft": False,
+                                    "authorAssociation": "OWNER",
                                     "body": "Closes #5",
                                     "closingIssuesReferences": {"nodes": []},
                                 }
@@ -657,7 +662,11 @@ class ExportProjectBoardTests(unittest.TestCase):
 
     def test_missing_project_and_missing_token_error_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, {"ORG_PROJECT_TOKEN": "", "GH_TOKEN": ""}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"ORG_PROJECT_TOKEN": "", "ORG_PROJECT_READ_TOKEN": "", "GH_TOKEN": ""},
+                clear=False,
+            ):
                 rc = main(["--out-dir", tmp])
                 self.assertEqual(rc, 1)
                 self.assertEqual(list(Path(tmp).iterdir()), [])
@@ -1272,6 +1281,498 @@ class ExportProjectBoardTests(unittest.TestCase):
         md = render_markdown_summary(snapshot)
         self.assertIn("# TotalDrop \\| Roadmap Line2 (Project #1)", md)
         self.assertIn("- **Description:** Track \\| issues across repos", md)
+
+    def test_reconcile_ignores_untrusted_fork_and_non_member_prs(self) -> None:
+        self.assertIn("authorAssociation", REPO_OPEN_PRS_QUERY)
+        for trusted in ("OWNER", "MEMBER", "COLLABORATOR", "owner"):
+            self.assertTrue(is_trusted_pr_author({"authorAssociation": trusted}))
+        for untrusted in (
+            "NONE",
+            "FIRST_TIMER",
+            "FIRST_TIME_CONTRIBUTOR",
+            "CONTRIBUTOR",
+            "MANNEQUIN",
+            "",
+            None,
+        ):
+            self.assertFalse(is_trusted_pr_author({"authorAssociation": untrusted}))
+
+        updates: list[dict] = []
+
+        def fake_requester(query: str, variables: dict, token: str) -> dict:
+            if query == PROJECT_META_QUERY:
+                return self._sample_project_meta(
+                    is_public=True,
+                    linked_repos=[{"id": "R_MONO", "nameWithOwner": "totaldrop-app/totaldrop"}],
+                )
+            if query == PROJECT_ITEMS_QUERY:
+                return {
+                    "organization": {
+                        "projectV2": {
+                            "items": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [
+                                    {
+                                        "id": "PVTI_10",
+                                        "type": "ISSUE",
+                                        "isArchived": False,
+                                        "createdAt": "2026-11-01T00:00:00Z",
+                                        "updatedAt": "2026-11-15T00:00:00Z",
+                                        "fieldValues": {
+                                            "nodes": [
+                                                {
+                                                    "__typename": "ProjectV2ItemFieldSingleSelectValue",
+                                                    "name": "Backlog",
+                                                    "optionId": "OPT_BACKLOG",
+                                                    "field": {"name": "Status"},
+                                                }
+                                            ]
+                                        },
+                                        "content": {
+                                            "__typename": "Issue",
+                                            "id": "I_10",
+                                            "number": 10,
+                                            "title": "Trusted member PR target",
+                                            "state": "OPEN",
+                                            "stateReason": None,
+                                            "url": "https://github.com/totaldrop-app/totaldrop/issues/10",
+                                            "repository": {"nameWithOwner": "totaldrop-app/totaldrop"},
+                                            "milestone": None,
+                                            "labels": {"nodes": []},
+                                            "assignees": {"nodes": []},
+                                        },
+                                    },
+                                    {
+                                        "id": "PVTI_11",
+                                        "type": "ISSUE",
+                                        "isArchived": False,
+                                        "createdAt": "2026-11-01T00:00:00Z",
+                                        "updatedAt": "2026-11-15T00:00:00Z",
+                                        "fieldValues": {
+                                            "nodes": [
+                                                {
+                                                    "__typename": "ProjectV2ItemFieldSingleSelectValue",
+                                                    "name": "Backlog",
+                                                    "optionId": "OPT_BACKLOG",
+                                                    "field": {"name": "Status"},
+                                                }
+                                            ]
+                                        },
+                                        "content": {
+                                            "__typename": "Issue",
+                                            "id": "I_11",
+                                            "number": 11,
+                                            "title": "Untrusted fork PR target",
+                                            "state": "OPEN",
+                                            "stateReason": None,
+                                            "url": "https://github.com/totaldrop-app/totaldrop/issues/11",
+                                            "repository": {"nameWithOwner": "totaldrop-app/totaldrop"},
+                                            "milestone": None,
+                                            "labels": {"nodes": []},
+                                            "assignees": {"nodes": []},
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    }
+                }
+            if query == ORG_REPOS_QUERY:
+                return {
+                    "organization": {
+                        "repositories": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "id": "R_MONO",
+                                    "name": "totaldrop",
+                                    "nameWithOwner": "totaldrop-app/totaldrop",
+                                    "isPrivate": False,
+                                }
+                            ],
+                        }
+                    }
+                }
+            if query == REPO_OPEN_ISSUES_QUERY:
+                return {
+                    "repository": {
+                        "issues": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}
+                    }
+                }
+            if query == REPO_OPEN_PRS_QUERY:
+                return {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "number": 100,
+                                    "title": "fix: trusted member PR",
+                                    "isDraft": False,
+                                    "authorAssociation": "MEMBER",
+                                    "body": "Closes #10",
+                                    "closingIssuesReferences": {"nodes": []},
+                                },
+                                {
+                                    "number": 101,
+                                    "title": "spam: untrusted fork PR",
+                                    "isDraft": False,
+                                    "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+                                    "body": "Closes #11",
+                                    "closingIssuesReferences": {"nodes": []},
+                                },
+                                {
+                                    "number": 102,
+                                    "title": "draft: untrusted NONE PR",
+                                    "isDraft": True,
+                                    "authorAssociation": "NONE",
+                                    "body": "Refs #11",
+                                    "closingIssuesReferences": {"nodes": []},
+                                },
+                            ],
+                        }
+                    }
+                }
+            if query == UPDATE_PROJECT_STATUS_MUTATION:
+                updates.append(variables)
+                return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": variables["itemId"]}}}
+            raise AssertionError(f"Unexpected query: {query}")
+
+        result = reconcile_project_board(
+            "totaldrop-app",
+            1,
+            "write-token",
+            post_add_settle_seconds=0.0,
+            requester=fake_requester,
+        )
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["applied_status_update_count"], 1)
+        self.assertEqual(
+            updates,
+            [
+                {
+                    "projectId": "PVT_1",
+                    "itemId": "PVTI_10",
+                    "fieldId": "F_STATUS",
+                    "optionId": "OPT_REV",
+                }
+            ],
+        )
+
+    def test_reconcile_moves_open_no_status_to_backlog_and_skips_empty_new_item_id(self) -> None:
+        mutations: list[tuple[str, dict]] = []
+
+        def fake_requester(query: str, variables: dict, token: str) -> dict:
+            if query == PROJECT_META_QUERY:
+                return self._sample_project_meta(
+                    is_public=True,
+                    linked_repos=[{"id": "R_MONO", "nameWithOwner": "totaldrop-app/totaldrop"}],
+                )
+            if query == PROJECT_ITEMS_QUERY:
+                return {
+                    "organization": {
+                        "projectV2": {
+                            "items": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [
+                                    {
+                                        "id": "PVTI_NO_STATUS",
+                                        "type": "ISSUE",
+                                        "isArchived": False,
+                                        "createdAt": "2026-11-01T00:00:00Z",
+                                        "updatedAt": "2026-11-15T00:00:00Z",
+                                        "fieldValues": {"nodes": []},
+                                        "content": {
+                                            "__typename": "Issue",
+                                            "id": "I_55",
+                                            "number": 55,
+                                            "title": "Tracked open issue without Status",
+                                            "state": "OPEN",
+                                            "stateReason": None,
+                                            "url": "https://github.com/totaldrop-app/totaldrop/issues/55",
+                                            "repository": {"nameWithOwner": "totaldrop-app/totaldrop"},
+                                            "milestone": None,
+                                            "labels": {"nodes": []},
+                                            "assignees": {"nodes": []},
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                }
+            if query == ORG_REPOS_QUERY:
+                return {
+                    "organization": {
+                        "repositories": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "id": "R_MONO",
+                                    "name": "totaldrop",
+                                    "nameWithOwner": "totaldrop-app/totaldrop",
+                                    "isPrivate": False,
+                                }
+                            ],
+                        }
+                    }
+                }
+            if query == REPO_OPEN_ISSUES_QUERY:
+                return {
+                    "repository": {
+                        "issues": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {"id": "I_55", "number": 55, "title": "Tracked open issue without Status"},
+                                {"id": "I_56", "number": 56, "title": "New issue with empty add response"},
+                            ],
+                        }
+                    }
+                }
+            if query == REPO_OPEN_PRS_QUERY:
+                return {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [],
+                        }
+                    }
+                }
+            if query == ADD_PROJECT_ITEM_MUTATION:
+                mutations.append(("add", variables))
+                return {"addProjectV2ItemById": {"item": None}}
+            if query == UPDATE_PROJECT_STATUS_MUTATION:
+                mutations.append(("update", variables))
+                return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": variables["itemId"]}}}
+            raise AssertionError(f"Unexpected query: {query}")
+
+        result = reconcile_project_board(
+            "totaldrop-app",
+            1,
+            "write-token",
+            post_add_settle_seconds=0.0,
+            requester=fake_requester,
+        )
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["applied_status_update_count"], 1)
+        self.assertEqual(result["planned_addition_count"], 1)
+        self.assertEqual(result["applied_addition_count"], 0)
+        self.assertEqual(result["added_items"], [])
+        self.assertEqual(
+            result["skipped_additions"],
+            [
+                {
+                    "ref": "totaldrop-app/totaldrop#56",
+                    "reason": "addProjectV2ItemById returned an empty item id",
+                }
+            ],
+        )
+        self.assertEqual(
+            mutations,
+            [
+                (
+                    "update",
+                    {
+                        "projectId": "PVT_1",
+                        "itemId": "PVTI_NO_STATUS",
+                        "fieldId": "F_STATUS",
+                        "optionId": "OPT_BACKLOG",
+                    },
+                ),
+                ("add", {"projectId": "PVT_1", "contentId": "I_56"}),
+            ],
+        )
+
+    def test_case_insensitive_repo_key_matching_across_issues_prs_and_linked_repos(self) -> None:
+        self.assertEqual(normalize_repo_key("TotalDrop-App/TotalDrop"), "totaldrop-app/totaldrop")
+        self.assertEqual(
+            extract_pr_linked_issues(
+                "TotalDrop-App/TotalDrop",
+                {
+                    "body": "Closes TotalDrop-App/TotalDrop-Core#42",
+                    "closingIssuesReferences": {"nodes": []},
+                },
+            ),
+            {("totaldrop-app/totaldrop-core", 42)},
+        )
+
+        mutations: list[tuple[str, dict]] = []
+
+        def fake_requester(query: str, variables: dict, token: str) -> dict:
+            if query == PROJECT_META_QUERY:
+                return self._sample_project_meta(
+                    is_public=True,
+                    linked_repos=[{"id": "R_MONO", "nameWithOwner": "TotalDrop-App/TotalDrop"}],
+                )
+            if query == PROJECT_ITEMS_QUERY:
+                return {
+                    "organization": {
+                        "projectV2": {
+                            "items": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [
+                                    {
+                                        "id": "PVTI_90",
+                                        "type": "ISSUE",
+                                        "isArchived": False,
+                                        "createdAt": "2026-11-01T00:00:00Z",
+                                        "updatedAt": "2026-11-15T00:00:00Z",
+                                        "fieldValues": {
+                                            "nodes": [
+                                                {
+                                                    "__typename": "ProjectV2ItemFieldSingleSelectValue",
+                                                    "name": "Backlog",
+                                                    "optionId": "OPT_BACKLOG",
+                                                    "field": {"name": "Status"},
+                                                }
+                                            ]
+                                        },
+                                        "content": {
+                                            "__typename": "Issue",
+                                            "id": "I_90",
+                                            "number": 90,
+                                            "title": "Mixed-case repo ref",
+                                            "state": "OPEN",
+                                            "stateReason": None,
+                                            "url": "https://github.com/totaldrop-app/totaldrop/issues/90",
+                                            "repository": {"nameWithOwner": "TotalDrop-App/TotalDrop"},
+                                            "milestone": None,
+                                            "labels": {"nodes": []},
+                                            "assignees": {"nodes": []},
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                }
+            if query == ORG_REPOS_QUERY:
+                return {
+                    "organization": {
+                        "repositories": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "id": "R_MONO",
+                                    "name": "totaldrop",
+                                    "nameWithOwner": "totaldrop-app/totaldrop",
+                                    "isPrivate": False,
+                                }
+                            ],
+                        }
+                    }
+                }
+            if query == REPO_OPEN_ISSUES_QUERY:
+                return {
+                    "repository": {
+                        "issues": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [{"id": "I_90", "number": 90, "title": "Mixed-case repo ref"}],
+                        }
+                    }
+                }
+            if query == REPO_OPEN_PRS_QUERY:
+                return {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "number": 200,
+                                    "title": "fix: case-insensitive match",
+                                    "isDraft": False,
+                                    "authorAssociation": "OWNER",
+                                    "body": "Closes TOTALDROP-APP/TOTALDROP#90",
+                                    "closingIssuesReferences": {"nodes": []},
+                                }
+                            ],
+                        }
+                    }
+                }
+            if query == UPDATE_PROJECT_STATUS_MUTATION:
+                mutations.append(("update", variables))
+                return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": variables["itemId"]}}}
+            raise AssertionError(f"Unexpected query: {query}")
+
+        result = reconcile_project_board(
+            "totaldrop-app",
+            1,
+            "write-token",
+            post_add_settle_seconds=0.0,
+            requester=fake_requester,
+        )
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["newly_linked_repositories"], [])
+        self.assertEqual(result["planned_addition_count"], 0)
+        self.assertEqual(result["applied_status_update_count"], 1)
+        self.assertEqual(
+            mutations,
+            [
+                (
+                    "update",
+                    {
+                        "projectId": "PVT_1",
+                        "itemId": "PVTI_90",
+                        "fieldId": "F_STATUS",
+                        "optionId": "OPT_REV",
+                    },
+                )
+            ],
+        )
+
+    def test_main_export_only_prefers_read_only_token_over_write_token(self) -> None:
+        sample_snapshot = {
+            "exported_at": "2026-11-16T11:00:00Z",
+            "org": "totaldrop-app",
+            "number": 1,
+            "title": "TotalDrop Board",
+            "short_description": "",
+            "url": "https://github.com/orgs/totaldrop-app/projects/1",
+            "public": True,
+            "closed": False,
+            "updated_at": "2026-11-16T10:00:00Z",
+            "skipped_private": False,
+            "views": [],
+            "fields": [],
+            "active_item_count": 0,
+            "archived_item_count": 0,
+            "columns": [],
+        }
+        seen_tokens: list[str] = []
+
+        def fake_fetch(org: str, number: int, token: str, **kwargs: object) -> dict:
+            seen_tokens.append(token)
+            return sample_snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "ORG_PROJECT_READ_TOKEN": "ro-project-tok",
+                        "ORG_PROJECT_TOKEN": "rw-project-tok",
+                        "GH_TOKEN": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch("export_project_board.fetch_project_snapshot", side_effect=fake_fetch),
+            ):
+                rc = main(["--out-dir", tmp])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_tokens, ["ro-project-tok"])
+
+    def test_project_board_workflow_withholds_write_token_on_pr_and_shortens_schedule_retention(
+        self,
+    ) -> None:
+        wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "project-board.yml"
+        text = wf_path.read_text(encoding="utf-8")
+        pr_job_idx = text.index("snapshot-pr:")
+        pr_job_block = text[pr_job_idx:]
+        self.assertNotIn("secrets.ORG_PROJECT_TOKEN", pr_job_block)
+        self.assertNotIn("ORG_PROJECT_TOKEN:", pr_job_block)
+        self.assertIn("secrets.ORG_PROJECT_READ_TOKEN", pr_job_block)
+        self.assertNotIn("--reconcile", pr_job_block)
+        self.assertIn("github.event_name == 'schedule' && 3", text[:pr_job_idx])
 
 
 if __name__ == "__main__":
